@@ -28,6 +28,9 @@ pub struct FindBar {
     case_sensitive: bool,
     whole_word: bool,
     regex: bool,
+    /// Off over a rendered preview, which has no text to replace or put
+    /// cursors in.
+    editing: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -51,6 +54,7 @@ impl FindBar {
             case_sensitive: false,
             whole_word: false,
             regex: false,
+            editing: true,
             _subscriptions: subscriptions,
         }
     }
@@ -86,6 +90,14 @@ impl FindBar {
         self.emit_query(cx);
     }
 
+    /// Whether Replace and All (select every match) are offered.
+    pub fn set_editing(&mut self, editing: bool, cx: &mut Context<Self>) {
+        if self.editing != editing {
+            self.editing = editing;
+            cx.notify();
+        }
+    }
+
     pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.input.update(cx, |input, cx| {
             input.set_value(text.to_string(), window, cx)
@@ -98,7 +110,7 @@ impl FindBar {
         match ks.key.as_str() {
             "enter" => {
                 let Some(query) = self.query(cx) else { return };
-                if ks.modifiers.alt {
+                if ks.modifiers.alt && self.editing {
                     cx.emit(FindBarEvent::SelectAll(query));
                 } else if ks.modifiers.shift {
                     cx.emit(FindBarEvent::Previous(query));
@@ -252,45 +264,49 @@ impl Render for FindBar {
                             }
                         }),
                     ))
-                    .child(text_button(
-                        "all",
-                        "All",
-                        &palette,
-                        cx.listener(|this, _, _, cx| {
-                            if let Some(q) = this.query(cx) {
-                                cx.emit(FindBarEvent::SelectAll(q));
-                            }
-                        }),
-                    )),
+                    .when(self.editing, |el| {
+                        el.child(text_button(
+                            "all",
+                            "All",
+                            &palette,
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(q) = this.query(cx) {
+                                    cx.emit(FindBarEvent::SelectAll(q));
+                                }
+                            }),
+                        ))
+                    }),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(input_box(&self.replace))
-                    .child(text_button(
-                        "replace",
-                        "Replace",
-                        &palette,
-                        cx.listener(|this, _, _, cx| {
-                            if let Some(q) = this.query(cx) {
-                                let with = this.replace.read(cx).value().to_string();
-                                cx.emit(FindBarEvent::Replace(q, with));
-                            }
-                        }),
-                    ))
-                    .child(text_button(
-                        "replace-all",
-                        "Replace All",
-                        &palette,
-                        cx.listener(|this, _, _, cx| {
-                            if let Some(q) = this.query(cx) {
-                                let with = this.replace.read(cx).value().to_string();
-                                cx.emit(FindBarEvent::ReplaceAll(q, with));
-                            }
-                        }),
-                    )),
-            )
+            .when(self.editing, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(input_box(&self.replace))
+                        .child(text_button(
+                            "replace",
+                            "Replace",
+                            &palette,
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(q) = this.query(cx) {
+                                    let with = this.replace.read(cx).value().to_string();
+                                    cx.emit(FindBarEvent::Replace(q, with));
+                                }
+                            }),
+                        ))
+                        .child(text_button(
+                            "replace-all",
+                            "Replace All",
+                            &palette,
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(q) = this.query(cx) {
+                                    let with = this.replace.read(cx).value().to_string();
+                                    cx.emit(FindBarEvent::ReplaceAll(q, with));
+                                }
+                            }),
+                        )),
+                )
+            })
     }
 }

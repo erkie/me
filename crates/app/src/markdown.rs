@@ -15,9 +15,9 @@ use gpui::{
     relative, rems,
 };
 use gpui_base::text::{CodeBlock, MarkdownExtensions};
-use gpui_base::{TextView, TextViewState, TextViewStyle};
+use gpui_base::{RangeHighlight, RenderedText, TextView, TextViewState, TextViewStyle};
 use me_syntax::{Syntax, language_by_name};
-use me_text::Rope;
+use me_text::{Matcher, Rope, SearchQuery};
 
 use crate::actions::{Copy, CopyPath, CopyRelativePath, RevealInFinder, SelectAll, TogglePreview};
 use crate::editor::{EditorEvent, EditorView};
@@ -29,6 +29,9 @@ type CodeHighlighter = Arc<dyn Fn(&CodeBlock) -> Vec<(Range<usize>, HighlightSty
 
 /// Re-render at most this often while the source changes.
 const REFRESH_DELAY: Duration = Duration::from_millis(120);
+
+/// Find highlights at most this many matches, like the editor.
+const MATCH_LIMIT: usize = 10_000;
 
 pub enum MarkdownEvent {
     /// A link to a local file was clicked (already resolved to a path).
@@ -47,7 +50,19 @@ pub struct MarkdownPreview {
     /// highlighter stays the same `Arc`. Rebuilt when the theme flips.
     highlighter: Option<(bool, CodeHighlighter)>,
     scroll: ScrollHandle,
-    _subscription: Subscription,
+    find: Option<PreviewFind>,
+    _subscriptions: Vec<Subscription>,
+}
+
+/// Cmd+F over the rendered text: what was searched and where the matches are.
+struct PreviewFind {
+    query: SearchQuery,
+    matcher: Arc<Matcher>,
+    /// The rendered text the matches index; searched again once it changes.
+    searched: Option<RenderedText>,
+    /// Byte ranges of the rendered text.
+    matches: Vec<Range<usize>>,
+    active: Option<usize>,
 }
 
 impl EventEmitter<MarkdownEvent> for MarkdownPreview {}
@@ -80,6 +95,9 @@ impl MarkdownPreview {
             (e.text(), e.revision())
         };
         let text = cx.new(|cx| TextViewState::markdown(&escape_prose_dollars(&text), cx));
+        // The rendered text changes after a parse lands; keep the find
+        // highlights on the new text.
+        let observe = cx.observe(&text, |this, _, cx| this.refresh_find(cx));
         Self {
             focus_handle: cx.focus_handle(),
             editor,
@@ -88,8 +106,145 @@ impl MarkdownPreview {
             refresh: None,
             highlighter: None,
             scroll: ScrollHandle::new(),
-            _subscription: subscription,
+            find: None,
+            _subscriptions: vec![subscription, observe],
         }
+    }
+
+    // ---------------------------------------------------------------------
+    // Find
+    // ---------------------------------------------------------------------
+
+    /// Highlights every match of `query` in the rendered text, or clears the
+    /// highlights. The current match stays where it was, or moves to the
+    /// first match after it.
+    pub fn set_search(&mut self, query: Option<&SearchQuery>, cx: &mut Context<Self>) {
+        if let (Some(query), Some(find)) = (query, &self.find)
+            && find.query == *query
+        {
+            self.refresh_find(cx);
+            return;
+        }
+        let Some((query, matcher)) = query.and_then(|q| Some((q.clone(), q.compile().ok()?)))
+        else {
+            if self.find.take().is_some() {
+                self.text
+                    .update(cx, |state, cx| state.clear_range_highlights(cx));
+            }
+            return;
+        };
+        let anchor = self.active_match().map(|m| m.start);
+        self.find = Some(PreviewFind {
+            query,
+            matcher: Arc::new(matcher),
+            searched: None,
+            matches: Vec::new(),
+            active: None,
+        });
+        self.search_rendered(cx);
+        if let Some(find) = &mut self.find {
+            let from = anchor.unwrap_or(0);
+            find.active = next_match(&find.matches, from, false);
+        }
+        self.show_matches(true, cx);
+    }
+
+    /// Enter/Shift+Enter, Cmd+G/Cmd+Shift+G: move to the next or previous
+    /// match, wrapping around.
+    pub fn find(&mut self, query: &SearchQuery, backwards: bool, cx: &mut Context<Self>) -> bool {
+        if self.find.as_ref().map(|f| &f.query) != Some(query) {
+            self.set_search(Some(query), cx);
+            return self.active_match().is_some();
+        }
+        self.search_rendered(cx);
+        let Some(find) = &mut self.find else {
+            return false;
+        };
+        find.active = match find.active.and_then(|ix| find.matches.get(ix)) {
+            Some(current) => {
+                let from = if backwards {
+                    current.start
+                } else {
+                    current.end
+                };
+                next_match(&find.matches, from, backwards)
+            }
+            None => next_match(&find.matches, 0, backwards),
+        };
+        self.show_matches(true, cx);
+        self.active_match().is_some()
+    }
+
+    /// The text selected in the preview, to seed the find bar with.
+    pub fn selected_text_for_find(&self, cx: &App) -> Option<String> {
+        let text = self.text.read(cx).selected_text();
+        let text = text.trim();
+        (!text.is_empty() && !text.contains('\n')).then(|| text.to_string())
+    }
+
+    fn active_match(&self) -> Option<Range<usize>> {
+        let find = self.find.as_ref()?;
+        find.matches.get(find.active?).cloned()
+    }
+
+    /// Searches the rendered text again if it changed since the last search.
+    /// Returns whether it did.
+    fn search_rendered(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(find) = &mut self.find else {
+            return false;
+        };
+        let rendered = self.text.read(cx).rendered_text();
+        if find.searched.as_ref() == Some(&rendered) {
+            return false;
+        }
+        let rope = Rope::from_str(rendered.as_str());
+        let previous = find
+            .active
+            .and_then(|ix| find.matches.get(ix))
+            .map(|m| m.start);
+        find.matches = find
+            .matcher
+            .find_all(&rope, 0..rope.len_chars(), MATCH_LIMIT)
+            .into_iter()
+            .map(|m| rope.char_to_byte(m.start)..rope.char_to_byte(m.end))
+            .filter(|m| !m.is_empty())
+            .collect();
+        find.active = previous.and_then(|from| next_match(&find.matches, from, false));
+        find.searched = Some(rendered);
+        true
+    }
+
+    /// The text changed (or was parsed): match the new text, without
+    /// scrolling.
+    fn refresh_find(&mut self, cx: &mut Context<Self>) {
+        if self.search_rendered(cx) {
+            self.show_matches(false, cx);
+        }
+    }
+
+    fn show_matches(&mut self, reveal: bool, cx: &mut Context<Self>) {
+        let Some(find) = &self.find else { return };
+        let palette = theme::palette(cx);
+        let highlights: Vec<_> = find
+            .matches
+            .iter()
+            .enumerate()
+            .map(|(ix, m)| {
+                let color = if Some(ix) == find.active {
+                    palette.find_match_active
+                } else {
+                    palette.find_match
+                };
+                RangeHighlight::new(m.clone(), color)
+            })
+            .collect();
+        let active = find.active.and_then(|ix| find.matches.get(ix)).cloned();
+        self.text.update(cx, |state, cx| {
+            state.set_range_highlights(highlights, cx).ok();
+            if let (true, Some(active)) = (reveal, active) {
+                state.reveal_range(active, cx).ok();
+            }
+        });
     }
 
     fn schedule_refresh(&mut self, cx: &mut Context<Self>) {
@@ -345,7 +500,12 @@ impl Render for MarkdownPreview {
             Some((dark, h)) if *dark == palette.is_dark => h.clone(),
             _ => {
                 let h = code_highlighter(palette.clone());
+                let flipped = self.highlighter.is_some();
                 self.highlighter = Some((palette.is_dark, h.clone()));
+                if flipped {
+                    // Find highlights bake in the theme's colors.
+                    self.show_matches(false, cx);
+                }
                 h
             }
         };
@@ -362,6 +522,18 @@ impl Render for MarkdownPreview {
             .markdown_extensions(markdown_extensions(&palette))
             .image_source(image_source(base))
             .selectable(true)
+            .on_reveal({
+                // Center a find match that's out of view.
+                let scroll = self.scroll.clone();
+                move |line, window, _| {
+                    let view = scroll.bounds();
+                    let offset = scroll.offset();
+                    let max = scroll.max_offset();
+                    let y = offset.y - (line.center().y - view.center().y);
+                    scroll.set_offset(gpui::point(offset.x, y.clamp(-max.y, px(0.))));
+                    window.refresh();
+                }
+            })
             .on_link_click(move |url, event, window, cx| {
                 // A right click on a link shows the context menu instead.
                 if is_secondary_click(event) {
@@ -437,6 +609,21 @@ impl Render for MarkdownPreview {
     }
 }
 
+/// The first match starting at or after `from` (or, going backwards, the
+/// last one ending at or before it), wrapping around.
+fn next_match(matches: &[Range<usize>], from: usize, backwards: bool) -> Option<usize> {
+    if matches.is_empty() {
+        return None;
+    }
+    if backwards {
+        let before = matches.iter().rposition(|m| m.end <= from);
+        Some(before.unwrap_or(matches.len() - 1))
+    } else {
+        let after = matches.iter().position(|m| m.start >= from);
+        Some(after.unwrap_or(0))
+    }
+}
+
 /// Control-click is a right click on macOS.
 fn is_control_click(modifiers: Modifiers) -> bool {
     cfg!(target_os = "macos") && modifiers.control
@@ -448,7 +635,7 @@ fn is_secondary_click(event: &ClickEvent) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::escape_prose_dollars;
+    use super::{escape_prose_dollars, next_match};
     use markdown::mdast::Node;
 
     /// Parse the way gpui-base does: GFM with math on.
@@ -467,6 +654,19 @@ mod tests {
                 .flatten()
                 .map(|child| count(child, is))
                 .sum::<usize>()
+    }
+
+    #[test]
+    fn find_steps_through_matches_and_wraps() {
+        let matches = [2..4, 10..12, 20..22];
+        assert_eq!(next_match(&[], 0, false), None);
+        // Incremental search starts at the match under the anchor.
+        assert_eq!(next_match(&matches, 10, false), Some(1));
+        assert_eq!(next_match(&matches, 11, false), Some(2));
+        assert_eq!(next_match(&matches, 21, false), Some(0));
+        // Previous: the last match ending before the current one starts.
+        assert_eq!(next_match(&matches, 10, true), Some(0));
+        assert_eq!(next_match(&matches, 2, true), Some(2));
     }
 
     #[test]

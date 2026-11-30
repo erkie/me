@@ -281,6 +281,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("secondary-shift-v", TogglePreview, workspace),
         KeyBinding::new("ctrl-g", GoToLine, workspace),
         KeyBinding::new("secondary-e", UseSelectionForFind, editor),
+        KeyBinding::new("secondary-e", UseSelectionForFind, Some("MarkdownPreview")),
         // Workspace
         // When an action has several bindings, the last one is shown in
         // menus and the command palette.
