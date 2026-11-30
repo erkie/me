@@ -2342,6 +2342,8 @@ impl Workspace {
         }
         let focus = self.tabs[ix].content_focus(cx);
         window.focus(&focus, cx);
+        // Find follows to the source or the rendered text.
+        self.sync_find_highlights(cx);
         cx.notify();
     }
 
@@ -2349,17 +2351,33 @@ impl Workspace {
     // Find
     // ---------------------------------------------------------------------
 
+    /// The rendered markdown the active tab shows, which find searches
+    /// instead of the source.
+    fn active_markdown(&self) -> Option<Entity<MarkdownPreview>> {
+        match self.active_tab()? {
+            Tab {
+                preview: Some(Preview::Markdown(markdown)),
+                show_preview: true,
+                ..
+            } => Some(markdown.clone()),
+            _ => None,
+        }
+    }
+
     fn open_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.active_tab().filter(|t| t.has_source) else {
             return;
         };
-        if tab.showing_preview() {
-            // Find works on the source.
+        if tab.showing_preview() && self.active_markdown().is_none() {
+            // Find works on the source of images and tables.
             self.toggle_preview(window, cx);
         }
-        let seed = self
-            .active_editor()
-            .and_then(|e| e.read(cx).selected_text());
+        let seed = match self.active_markdown() {
+            Some(markdown) => markdown.read(cx).selected_text_for_find(cx),
+            None => self
+                .active_editor()
+                .and_then(|e| e.read(cx).selected_text()),
+        };
         self.find_bar_open = true;
         self.find_bar
             .update(cx, |bar, cx| bar.show(seed, window, cx));
@@ -2373,14 +2391,19 @@ impl Workspace {
         } else {
             None
         };
+        let markdown = self.active_markdown();
         for (ix, tab) in self.tabs.iter().enumerate() {
-            let q = if Some(ix) == self.active {
-                query.as_ref()
-            } else {
-                None
-            };
+            let active = Some(ix) == self.active;
+            let in_preview = active && markdown.is_some();
+            let q = query.as_ref().filter(|_| active && !in_preview);
             tab.editor.update(cx, |e, cx| e.set_search(q, cx));
+            if let Some(Preview::Markdown(preview)) = &tab.preview {
+                let q = query.as_ref().filter(|_| in_preview);
+                preview.update(cx, |p, cx| p.set_search(q, cx));
+            }
         }
+        self.find_bar
+            .update(cx, |bar, cx| bar.set_editing(markdown.is_none(), cx));
     }
 
     fn on_find_bar_event(
@@ -2390,6 +2413,25 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(markdown) = self.active_markdown() {
+            match event {
+                FindBarEvent::QueryChanged(query) => {
+                    markdown.update(cx, |m, cx| m.set_search(query.as_ref(), cx));
+                }
+                FindBarEvent::Next(q) => {
+                    markdown.update(cx, |m, cx| m.find(q, false, cx));
+                }
+                FindBarEvent::Previous(q) => {
+                    markdown.update(cx, |m, cx| m.find(q, true, cx));
+                }
+                FindBarEvent::Close => self.close_find_bar(window, cx),
+                // Nothing to edit in rendered text.
+                FindBarEvent::SelectAll(_)
+                | FindBarEvent::Replace(..)
+                | FindBarEvent::ReplaceAll(..) => {}
+            }
+            return;
+        }
         let Some(editor) = self.active_editor() else {
             return;
         };
@@ -2434,6 +2476,10 @@ impl Workspace {
 
     fn find_step(&mut self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
         let query = self.find_bar.read(cx).query(cx);
+        if let (Some(q), Some(markdown)) = (&query, self.active_markdown()) {
+            markdown.update(cx, |m, cx| m.find(q, backwards, cx));
+            return;
+        }
         match (query, self.active_editor()) {
             (Some(q), Some(editor)) => {
                 editor.update(cx, |e, cx| e.find(&q, backwards, cx));
@@ -3760,10 +3806,13 @@ impl Render for Workspace {
                 cx.listener(|this, _: &FindPrevious, window, cx| this.find_step(true, window, cx)),
             )
             .on_action(cx.listener(|this, _: &UseSelectionForFind, window, cx| {
-                if let Some(text) = this
-                    .active_editor()
-                    .and_then(|e| e.read(cx).selected_text())
-                {
+                let text = match this.active_markdown() {
+                    Some(markdown) => markdown.read(cx).selected_text_for_find(cx),
+                    None => this
+                        .active_editor()
+                        .and_then(|e| e.read(cx).selected_text()),
+                };
+                if let Some(text) = text {
                     this.find_bar
                         .update(cx, |bar, cx| bar.set_text(&text, window, cx));
                     this.sync_find_highlights(cx);
